@@ -1,0 +1,268 @@
+name: Build LibGodot
+
+on:
+  workflow_dispatch:
+    inputs:
+      godot_ref:
+        description: Godot tag to build (e.g. 4.8-stable), or "latest" for the newest stable release.
+        default: latest
+        type: string
+      publish:
+        description: Publish a GitHub release with the built libraries.
+        default: true
+        type: boolean
+  schedule:
+    # Every Monday: build the newest stable Godot release if it hasn't been published here yet.
+    - cron: "17 4 * * 1"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: libgodot-${{ github.event.inputs.godot_ref || 'scheduled' }}
+  cancel-in-progress: false
+
+env:
+  # Flags shared by every build. library_type=shared_library is what makes this LibGodot.
+  SCONS_FLAGS: >-
+    library_type=shared_library
+    redirect_build_objects=yes
+  PYTHONIOENCODING: utf8
+
+jobs:
+  resolve:
+    name: Resolve Godot version
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      build: ${{ steps.resolve.outputs.build }}
+    steps:
+      - id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED: ${{ github.event.inputs.godot_ref || 'latest' }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$REQUESTED" = "latest" ]; then
+            TAG=$(gh api repos/godotengine/godot/releases/latest --jq .tag_name)
+          else
+            TAG="$REQUESTED"
+          fi
+          echo "Godot tag: $TAG"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+          # Scheduled runs only build when this repo has no release for the tag yet.
+          if [ "$EVENT" = "schedule" ] && gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG already exists, nothing to do."
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    name: ${{ matrix.platform }} (${{ matrix.variant }})
+    needs: resolve
+    if: needs.resolve.outputs.build == 'true'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [linux-x86_64, windows-x86_64, macos-universal]
+        variant: [debug, production]
+        include:
+          - platform: linux-x86_64
+            # One LTS behind latest, like Godot's own CI, for wider glibc compatibility.
+            runner: ubuntu-24.04
+            scons-platform: linuxbsd
+          # Uncomment for Linux ARM (free hosted ARM runners on public repos):
+          # - platform: linux-arm64
+          #   variant: debug
+          #   runner: ubuntu-24.04-arm
+          #   scons-platform: linuxbsd
+          - platform: windows-x86_64
+            runner: windows-latest
+            scons-platform: windows
+          - platform: macos-universal
+            runner: macos-latest
+            scons-platform: macos
+          # For development: debugger, profiler, remote debugging, extra runtime checks (-O2),
+          # plus debug symbols so you can step into engine code from your host app's debugger.
+          - variant: debug
+            target: template_debug
+            variant-flags: debug_symbols=yes
+          # For shipping: -O3 + LTO (~7 GB RAM; fine on hosted runners). LTO is skipped on MSVC by design.
+          # To get symbols for crash reports, add: debug_symbols=yes separate_debug_symbols=yes
+          - variant: production
+            target: template_release
+            variant-flags: production=yes
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout Godot ${{ needs.resolve.outputs.tag }}
+        uses: actions/checkout@v7
+        with:
+          repository: godotengine/godot
+          ref: ${{ needs.resolve.outputs.tag }}
+          submodules: recursive
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: 3.x
+
+      - name: Install SCons
+        run: python -m pip install scons "zstandard; python_version < '3.14'"
+
+      - name: Restore SCons cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ github.workspace }}/.scons_cache
+          key: scons-${{ matrix.platform }}-${{ matrix.variant }}-${{ needs.resolve.outputs.tag }}-${{ github.run_id }}
+          restore-keys: |
+            scons-${{ matrix.platform }}-${{ matrix.variant }}-${{ needs.resolve.outputs.tag }}-
+            scons-${{ matrix.platform }}-${{ matrix.variant }}-
+
+      # --- Platform dependencies --------------------------------------------------------------
+      # Godot ships scripts that download prebuilt static SDKs into the folder SCons looks in by
+      # default, so they're picked up without extra flags. Any that fail just disable that feature.
+
+      - name: Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          # wayland-scanner; without it Wayland support is silently disabled.
+          sudo apt-get install -y libwayland-bin
+
+      - name: AccessKit (static, screen reader support)
+        id: accesskit
+        run: |
+          if python misc/scripts/install_accesskit.py; then echo "flag=accesskit=yes" >> "$GITHUB_OUTPUT";
+          else echo "::warning::AccessKit install failed, building without it."; echo "flag=accesskit=no" >> "$GITHUB_OUTPUT"; fi
+
+      - name: ANGLE (Windows/macOS)
+        id: angle
+        if: runner.os != 'Linux'
+        run: |
+          if python misc/scripts/install_angle.py; then echo "flag=angle=yes" >> "$GITHUB_OUTPUT";
+          else echo "::warning::ANGLE install failed, building without it."; echo "flag=angle=no" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Direct3D 12 SDK (Windows)
+        id: d3d12
+        if: runner.os == 'Windows'
+        run: |
+          if python misc/scripts/install_d3d12_sdk_windows.py; then echo "flag=d3d12=yes" >> "$GITHUB_OUTPUT";
+          else echo "::warning::D3D12 SDK install failed, building without it."; echo "flag=d3d12=no" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Vulkan SDK / MoltenVK (macOS)
+        id: vulkan
+        if: runner.os == 'macOS'
+        run: |
+          if sh misc/scripts/install_vulkan_sdk_macos.sh; then echo "flag=vulkan=yes" >> "$GITHUB_OUTPUT";
+          else echo "::warning::Vulkan SDK install failed, building without Vulkan (Metal still works)."; echo "flag=vulkan=no" >> "$GITHUB_OUTPUT"; fi
+
+      # --- Build ------------------------------------------------------------------------------
+
+      - name: Build
+        env:
+          FLAGS: >-
+            target=${{ matrix.target }} ${{ env.SCONS_FLAGS }} ${{ matrix.variant-flags }}
+            ${{ steps.accesskit.outputs.flag }} ${{ steps.angle.outputs.flag }}
+            ${{ steps.d3d12.outputs.flag }} ${{ steps.vulkan.outputs.flag }}
+          CACHE: cache_path=${{ github.workspace }}/.scons_cache cache_limit=4
+        run: |
+          rm -rf editor  # Keep editor code out of template builds (as Godot's CI does).
+          if [ "${{ runner.os }}" = "Linux" ] && [ "${{ matrix.variant }}" = "debug" ]; then
+            # Keep the .so lean: symbols go to a .debugsymbols file next to it, which gdb/lldb find
+            # automatically via the embedded debuglink. (Windows/MSVC always writes a separate .pdb;
+            # macOS gets a .dSYM in the Package step.)
+            FLAGS="$FLAGS separate_debug_symbols=yes"
+          fi
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            # Build both architectures; they're merged into a universal binary below.
+            scons platform=macos arch=x86_64 metal=no $FLAGS $CACHE
+            scons platform=macos arch=arm64 $FLAGS $CACHE
+          else
+            scons platform=${{ matrix.scons-platform }} arch=x86_64 $FLAGS $CACHE
+          fi
+          ls -la bin/
+
+      # --- Package ----------------------------------------------------------------------------
+
+      - name: Package
+        id: package
+        run: |
+          NAME="libgodot-${{ needs.resolve.outputs.tag }}-${{ matrix.platform }}-${{ matrix.variant }}"
+          OUT="dist/$NAME"
+          mkdir -p "$OUT/lib" "$OUT/include"
+
+          TARGET="${{ matrix.target }}"
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            X64=$(ls bin/libgodot.macos.$TARGET.x86_64*.dylib)
+            ARM=$(ls bin/libgodot.macos.$TARGET.arm64*.dylib)
+            UNI="$OUT/lib/libgodot.macos.$TARGET.universal.dylib"
+            lipo -create "$X64" "$ARM" -output "$UNI"
+            # Make the dylib linkable via rpath instead of the build machine's path.
+            install_name_tool -id "@rpath/$(basename "$UNI")" "$UNI"
+            if [ "${{ matrix.variant }}" = "debug" ]; then
+              # Collect DWARF from the object files into a universal .dSYM before stripping.
+              dsymutil "$UNI" -o "$UNI.dSYM"
+            fi
+            strip -x "$UNI"
+          else
+            # Top-level files in bin/ are the build outputs (objects live in bin/obj/).
+            # Windows: the .dll, its import .lib, D3D12 runtime DLLs, and the .pdb for debug builds.
+            # Linux debug: the .so plus its .debugsymbols file.
+            find bin -maxdepth 1 -type f -exec cp {} "$OUT/lib/" \;
+          fi
+
+          # Headers: libgodot.h + the GDExtension interface it includes (generated during the build).
+          cp core/extension/gdextension_interface.gen.h "$OUT/include/gdextension_interface.h"
+          sed 's|#include "core/extension/gdextension_interface.gen.h"|#include "gdextension_interface.h"|' \
+            core/extension/libgodot.h > "$OUT/include/libgodot.h"
+          cp core/extension/gdextension_interface.json "$OUT/include/"
+          cp LICENSE.txt COPYRIGHT.txt "$OUT/"
+          echo "${{ needs.resolve.outputs.tag }} ($(git rev-parse HEAD))" > "$OUT/GODOT_VERSION.txt"
+
+          echo "Packaged files:"; find "$OUT" -type f | sort
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: dist/${{ steps.package.outputs.name }}
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: [resolve, build]
+    if: needs.resolve.outputs.build == 'true' && (github.event_name == 'schedule' || github.event.inputs.publish == 'true')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+
+      - name: Zip and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          cd artifacts
+          for d in */; do (cd "$d" && zip -qr "../${d%/}.zip" .); done
+          ls -la *.zip
+
+          NOTES="LibGodot (shared library) built from godotengine/godot@$TAG.
+          \`*-debug\` = template_debug with debug symbols, for development.
+          \`*-production\` = template_release with production=yes (LTO), for shipping."
+
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" *.zip --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" *.zip --repo "$GITHUB_REPOSITORY" \
+              --title "LibGodot $TAG" --notes "$NOTES"
+          fi
