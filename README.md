@@ -1,12 +1,14 @@
+# Is this claude or not i guess we will never know . Impossible to find out, .
+
 # libgodot builds
 
 GitHub Actions workflow that builds [LibGodot](https://docs.godotengine.org/en/stable/classes/class_godotinstance.html)
 (Godot as a shared library) for Linux, Windows and macOS, in two variants:
 
-| Variant      | Flags                                         | Use for     |
-|--------------|-----------------------------------------------|-------------|
-| `debug`      | `target=template_debug debug_symbols=yes`     | development: debugger, profiler, `--remote-debug`, runtime checks; symbols for stepping into engine code |
-| `production` | `target=template_release production=yes`      | shipping: `-O3` + LTO (no LTO on MSVC, by design) |
+| Variant      | Flags                                     | Use for                                                                                                  |
+| ------------ | ----------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `debug`      | `target=template_debug debug_symbols=yes` | development: debugger, profiler, `--remote-debug`, runtime checks; symbols for stepping into engine code |
+| `production` | `target=template_release production=yes`  | shipping: `-O3` + LTO (no LTO on MSVC, by design)                                                        |
 
 Both expose the same GDExtension API, so host code works with either; `OS.is_debug_build()` tells them apart.
 
@@ -15,8 +17,8 @@ but the workflow.
 
 ## Usage
 
-- **Manual:** Actions → *Build LibGodot* → *Run workflow*. Enter a tag (`4.8-stable`, `4.8.1-stable`, …)
-  or leave `latest`. The build outputs are attached as workflow artifacts and, with *publish* ticked, as a
+- **Manual:** Actions → _Build LibGodot_ → _Run workflow_. Enter a tag (`4.8-stable`, `4.8.1-stable`, …)
+  or leave `latest`. The build outputs are attached as workflow artifacts and, with _publish_ ticked, as a
   GitHub release named after the Godot tag.
 - **Automatic:** every Monday the workflow checks for a new stable Godot release and builds and publishes
   it if this repo doesn't have a release for that tag yet.
